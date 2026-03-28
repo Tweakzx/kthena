@@ -57,20 +57,23 @@ var (
 )
 
 type sglangEngine struct {
-	// The address of sglang's query metrics is http://{model server}:MetricPort/metrics
-	// Default is 30000
-	MetricPort uint32
 }
+
+const defaultMetricPort uint32 = 30000
 
 func NewSglangEngine() *sglangEngine {
-	// TODO: Get MetricsPort from sglang configuration
-	return &sglangEngine{
-		MetricPort: 30000,
-	}
+	return &sglangEngine{}
 }
 
-func (engine *sglangEngine) GetPodMetrics(pod *corev1.Pod) (map[string]*dto.MetricFamily, error) {
-	url := fmt.Sprintf("http://%s:%d/metrics", pod.Status.PodIP, engine.MetricPort)
+func metricPortOrDefault(port uint32) uint32 {
+	if port > 0 {
+		return port
+	}
+	return defaultMetricPort
+}
+
+func (engine *sglangEngine) GetPodMetrics(pod *corev1.Pod, port uint32) (map[string]*dto.MetricFamily, error) {
+	url := fmt.Sprintf("http://%s:%d/metrics", pod.Status.PodIP, metricPortOrDefault(port))
 	allMetrics, err := metrics.ParseMetricsURL(url)
 	if err != nil {
 		return nil, err
@@ -120,6 +123,6 @@ func (engine *sglangEngine) GetHistogramPodMetrics(allMetrics map[string]*dto.Me
 }
 
 // GetPodModels retrieves the list of models from a pod running the sglang engine.
-func (engine *sglangEngine) GetPodModels(pod *corev1.Pod) ([]string, error) {
-	return vllm.FetchPodModels(pod.Status.PodIP, engine.MetricPort)
+func (engine *sglangEngine) GetPodModels(pod *corev1.Pod, port uint32) ([]string, error) {
+	return vllm.FetchPodModels(pod.Status.PodIP, metricPortOrDefault(port))
 }

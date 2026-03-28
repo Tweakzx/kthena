@@ -34,6 +34,8 @@ var (
 	TTFT              = "vllm:time_to_first_token_seconds"
 )
 
+const defaultMetricPort uint32 = 8000
+
 var (
 	CounterAndGaugeMetrics = []string{
 		KVCacheUsage,
@@ -56,20 +58,21 @@ var (
 )
 
 type vllmEngine struct {
-	// The address of vllm's query metrics is http://{model server}:MetricPort/metrics
-	// Default is 8000
-	MetricPort uint32
 }
 
 func NewVllmEngine() *vllmEngine {
-	// TODO: Get MetricsPort from vllm configuration
-	return &vllmEngine{
-		MetricPort: 8000,
-	}
+	return &vllmEngine{}
 }
 
-func (engine *vllmEngine) GetPodMetrics(pod *corev1.Pod) (map[string]*dto.MetricFamily, error) {
-	url := fmt.Sprintf("http://%s:%d/metrics", pod.Status.PodIP, engine.MetricPort)
+func metricPortOrDefault(port uint32) uint32 {
+	if port > 0 {
+		return port
+	}
+	return defaultMetricPort
+}
+
+func (engine *vllmEngine) GetPodMetrics(pod *corev1.Pod, port uint32) (map[string]*dto.MetricFamily, error) {
+	url := fmt.Sprintf("http://%s:%d/metrics", pod.Status.PodIP, metricPortOrDefault(port))
 	allMetrics, err := metrics.ParseMetricsURL(url)
 	if err != nil {
 		return nil, err

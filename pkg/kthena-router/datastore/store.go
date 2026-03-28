@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -134,18 +135,18 @@ type CallbackFunc func(data EventData)
 
 // PodRuntimeInspector fetches runtime metrics and loaded models for a pod.
 type PodRuntimeInspector interface {
-	GetPodMetrics(engine string, pod *corev1.Pod, previousHistogram map[string]*dto.Histogram) (map[string]float64, map[string]*dto.Histogram)
-	GetPodModels(engine string, pod *corev1.Pod) ([]string, error)
+	GetPodMetrics(engine string, pod *corev1.Pod, port uint32, previousHistogram map[string]*dto.Histogram) (map[string]float64, map[string]*dto.Histogram)
+	GetPodModels(engine string, pod *corev1.Pod, port uint32) ([]string, error)
 }
 
 type realPodRuntimeInspector struct{}
 
-func (realPodRuntimeInspector) GetPodMetrics(engine string, pod *corev1.Pod, previousHistogram map[string]*dto.Histogram) (map[string]float64, map[string]*dto.Histogram) {
-	return backend.GetPodMetrics(engine, pod, previousHistogram)
+func (realPodRuntimeInspector) GetPodMetrics(engine string, pod *corev1.Pod, port uint32, previousHistogram map[string]*dto.Histogram) (map[string]float64, map[string]*dto.Histogram) {
+	return backend.GetPodMetrics(engine, pod, port, previousHistogram)
 }
 
-func (realPodRuntimeInspector) GetPodModels(engine string, pod *corev1.Pod) ([]string, error) {
-	return backend.GetPodModels(engine, pod)
+func (realPodRuntimeInspector) GetPodModels(engine string, pod *corev1.Pod, port uint32) ([]string, error) {
+	return backend.GetPodModels(engine, pod, port)
 }
 
 type Option func(*store)
@@ -248,7 +249,8 @@ type QueueStat struct {
 type PodInfo struct {
 	Pod *corev1.Pod
 	// Name of AI inference engine
-	engine string
+	engine      string
+	metricsPort uint32
 	// TODO: add metrics here
 	GPUCacheUsage     float64 // GPU KV-cache usage.
 	RequestWaitingNum float64 // Number of requests waiting to be processed.
@@ -638,12 +640,10 @@ func (s *store) AddOrUpdatePod(pod *corev1.Pod, modelServers []*aiv1alpha1.Model
 	podName := utils.GetNamespaceName(pod)
 
 	newModelServers := sets.New[types.NamespacedName]()
-	var engine string
+	engine, metricsPort := resolvePodRuntimeConfig(podName, modelServers)
 	for _, ms := range modelServers {
 		modelServerName := utils.GetNamespaceName(ms)
 		newModelServers.Insert(modelServerName)
-		// NOTE: even if a pod belongs to multiple model servers, the backend should be the same
-		engine = string(ms.Spec.InferenceEngine)
 		if value, ok := s.modelServer.Load(modelServerName); ok {
 			ms := value.(*modelServer)
 			ms.addPod(podName)
@@ -670,6 +670,7 @@ func (s *store) AddOrUpdatePod(pod *corev1.Pod, modelServers []*aiv1alpha1.Model
 		oldPodInfo.mutex.Lock()
 		oldPodInfo.Pod = pod
 		oldPodInfo.engine = engine
+		oldPodInfo.metricsPort = metricsPort
 		oldPodInfo.modelServer = newModelServers
 		oldPodInfo.mutex.Unlock()
 		return nil
@@ -679,6 +680,7 @@ func (s *store) AddOrUpdatePod(pod *corev1.Pod, modelServers []*aiv1alpha1.Model
 	newPodInfo := &PodInfo{
 		Pod:         pod,
 		engine:      engine,
+		metricsPort: metricsPort,
 		modelServer: newModelServers,
 		models:      sets.New[string](),
 	}
@@ -710,6 +712,9 @@ func (s *store) AppendModelServerToPod(pod *corev1.Pod, modelServers []*aiv1alph
 			// NOTE: even if a pod belongs to multiple model servers, the backend should be the same
 			if podInfo.engine == "" {
 				podInfo.engine = string(ms.Spec.InferenceEngine)
+			}
+			if podInfo.metricsPort == 0 && ms.Spec.WorkloadPort.Port > 0 {
+				podInfo.metricsPort = uint32(ms.Spec.WorkloadPort.Port)
 			}
 
 			// Update modelServer object to include this pod
@@ -1172,7 +1177,7 @@ func (s *store) updatePodMetrics(pod *PodInfo) {
 	}
 
 	previousHistogram := getPreviousHistogram(pod)
-	gaugeMetrics, histogramMetrics := s.getPodRuntimeInspector().GetPodMetrics(pod.engine, pod.Pod, previousHistogram)
+	gaugeMetrics, histogramMetrics := s.getPodRuntimeInspector().GetPodMetrics(pod.engine, pod.Pod, pod.metricsPort, previousHistogram)
 	if gaugeMetrics != nil {
 		updateGaugeMetricsInfo(pod, gaugeMetrics)
 	}
@@ -1187,13 +1192,46 @@ func (s *store) updatePodModels(podInfo *PodInfo) {
 		return
 	}
 
-	models, err := s.getPodRuntimeInspector().GetPodModels(podInfo.engine, podInfo.Pod)
+	models, err := s.getPodRuntimeInspector().GetPodModels(podInfo.engine, podInfo.Pod, podInfo.metricsPort)
 	if err != nil {
 		klog.V(4).Infof("failed to get models of pod %s/%s: %v", podInfo.Pod.GetNamespace(), podInfo.Pod.GetName(), err)
 		return
 	}
 
 	podInfo.UpdateModels(models)
+}
+
+func resolvePodRuntimeConfig(podName types.NamespacedName, modelServers []*aiv1alpha1.ModelServer) (string, uint32) {
+	if len(modelServers) == 0 {
+		return "", 0
+	}
+
+	ordered := slices.Clone(modelServers)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return utils.GetNamespaceName(ordered[i]).String() < utils.GetNamespaceName(ordered[j]).String()
+	})
+
+	engine := string(ordered[0].Spec.InferenceEngine)
+	port := uint32(0)
+	if ordered[0].Spec.WorkloadPort.Port > 0 {
+		port = uint32(ordered[0].Spec.WorkloadPort.Port)
+	}
+
+	for _, ms := range ordered[1:] {
+		if string(ms.Spec.InferenceEngine) != engine {
+			klog.Warningf("pod %s matched model servers with different inference engines; using %s from %s", podName, engine, utils.GetNamespaceName(ordered[0]))
+			continue
+		}
+		msPort := uint32(0)
+		if ms.Spec.WorkloadPort.Port > 0 {
+			msPort = uint32(ms.Spec.WorkloadPort.Port)
+		}
+		if msPort != port {
+			klog.Warningf("pod %s matched model servers with different workload ports; using %d from %s", podName, port, utils.GetNamespaceName(ordered[0]))
+		}
+	}
+
+	return engine, port
 }
 
 func getPreviousHistogram(podinfo *PodInfo) map[string]*dto.Histogram {
