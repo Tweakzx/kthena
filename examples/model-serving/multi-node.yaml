@@ -59,6 +59,8 @@ spec:
                 command:
                   - sh
                   - -c
+                  # Kthena injects ENTRY_ADDRESS for each worker pod and points it
+                  # at the matching entry pod's headless service address.
                   - "bash /vllm-workspace/examples/online_serving/multi-node-serving.sh worker --ray_address=$(ENTRY_ADDRESS)"
                 resources:
                   limits:
